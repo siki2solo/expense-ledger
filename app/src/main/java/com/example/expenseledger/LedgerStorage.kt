@@ -101,7 +101,8 @@ enum class DateWindowFilter(val label: String) {
     ALL("All Dates"),
     TODAY("Today"),
     SEVEN_DAYS("7D"),
-    MONTH("Month")
+    MONTH("Month"),
+    CUSTOM("Custom")
 }
 
 enum class ExpenseSortOrder(val label: String) {
@@ -307,7 +308,9 @@ data class ExpenseRecord(
     val paidAmount: Double = 0.0,
     val partialPayments: List<PartialPaymentRecord> = emptyList(),
     val receiptAttachment: ReceiptAttachmentRecord? = null,
-    val splitShares: List<ExpenseSplitShare> = emptyList()
+    val splitShares: List<ExpenseSplitShare> = emptyList(),
+    val warrantyExpiryDate: String? = null,
+    val returnDeadlineDate: String? = null
 )
 
 data class CalcHistoryRecord(
@@ -362,7 +365,34 @@ data class LedgerSnapshot(
     val iouRepayments: List<IouRepaymentRecord> = emptyList(),
     val savingsGoals: List<SavingsGoalItem> = emptyList(),
     val goalTransactions: List<GoalTransaction> = emptyList(),
-    val autoLockSeconds: Int = 0
+    val autoLockSeconds: Int = 0,
+    val upiVpa: String? = null,
+    val cardBillingDay: Int = 18,
+    val cardGraceDays: Int = 20,
+    val cardCreditLimit: Double = 50000.0
+)
+
+data class SafeToSpendSummary(
+    val totalMonthlyBudget: Double,
+    val monthSpent: Double,
+    val remainingBudget: Double,
+    val daysElapsed: Int,
+    val daysRemaining: Int,
+    val dailyBurnRate: Double,
+    val safeToSpendPerDay: Double,
+    val projectedMonthEndSpend: Double,
+    val paceLabel: String
+)
+
+data class CreditCardCycleSummary(
+    val cycleStartKey: String,
+    val cycleEndKey: String,
+    val nextPaymentDueKey: String,
+    val unbilledCycleSpend: Double,
+    val billedStatementDue: Double,
+    val totalOutstanding: Double,
+    val creditLimit: Double,
+    val utilizationPct: Int
 )
 
 data class CalendarDayCell(
@@ -1177,7 +1207,12 @@ object LedgerMath {
         }
     }
 
-    fun filterByDateWindow(exp: ExpenseRecord, window: DateWindowFilter): Boolean {
+    fun filterByDateWindow(
+        exp: ExpenseRecord,
+        window: DateWindowFilter,
+        customStart: String = "",
+        customEnd: String = ""
+    ): Boolean {
         if (window == DateWindowFilter.ALL) return true
         if (exp.createdAt.length < 10) return false
         val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
@@ -1192,6 +1227,13 @@ object LedgerMath {
                 val todayMs = fmt.parse(todayStr)?.time ?: return false
                 val diffDays = (todayMs - expMs) / MS_PER_DAY
                 diffDays in 0..6
+            }
+            DateWindowFilter.CUSTOM -> {
+                val s = customStart.trim()
+                val e = customEnd.trim()
+                val afterStart = s.length != 10 || datePart >= s
+                val beforeEnd = e.length != 10 || datePart <= e
+                afterStart && beforeEnd
             }
         }
     }
@@ -1795,6 +1837,198 @@ object LedgerMath {
             .ifEmpty { "Voice Entry" }
         return ParsedSmsResult(true, amt, entryType, mode, quote.replaceFirstChar { it.uppercase() })
     }
+
+    fun computeSafeToSpend(snapshot: LedgerSnapshot, monthKey: String? = null): SafeToSpendSummary {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val todayStr = fmt.format(Date())
+        val targetMonth = if (monthKey.isNullOrBlank()) todayStr.take(7) else monthKey
+        val parts = targetMonth.split("-")
+        val y = parts.getOrNull(0)?.toIntOrNull() ?: 2026
+        val m = (parts.getOrNull(1)?.toIntOrNull() ?: 11) - 1
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { set(y, m, 1, 0, 0, 0) }
+        val daysInMonth = cal.getActualMaximum(Calendar.DAY_OF_MONTH).coerceAtLeast(1)
+        val daysElapsed = if (todayStr.startsWith(targetMonth)) {
+            (todayStr.drop(8).take(2).toIntOrNull() ?: 1).coerceIn(1, daysInMonth)
+        } else {
+            daysInMonth
+        }
+        val daysRemaining = (daysInMonth - daysElapsed + 1).coerceAtLeast(1)
+        val totalBudget = kotlin.math.round(snapshot.labels.sumOf { (it.monthlyBudget ?: 0.0).coerceAtLeast(0.0) } * 100.0) / 100.0
+        val monthExps = snapshot.expenses.filter { it.entryType == EntryType.EXPENSE && it.createdAt.startsWith(targetMonth) }
+        val monthSpent = kotlin.math.round(monthExps.sumOf { it.balance.coerceAtLeast(0.0) } * 100.0) / 100.0
+        val remBudget = kotlin.math.round((totalBudget - monthSpent).coerceAtLeast(0.0) * 100.0) / 100.0
+        val burnRate = kotlin.math.round((monthSpent / daysElapsed) * 100.0) / 100.0
+        val safePerDay = if (totalBudget > 0.0) kotlin.math.round((remBudget / daysRemaining) * 100.0) / 100.0 else 0.0
+        val projected = kotlin.math.round(burnRate * daysInMonth * 100.0) / 100.0
+        val pace = when {
+            totalBudget <= 0.0 -> "No Cap"
+            monthSpent > totalBudget || projected > totalBudget * 1.05 -> "Over Pace"
+            projected > totalBudget * 0.90 -> "Caution"
+            else -> "On Track"
+        }
+        return SafeToSpendSummary(
+            totalMonthlyBudget = totalBudget,
+            monthSpent = monthSpent,
+            remainingBudget = remBudget,
+            daysElapsed = daysElapsed,
+            daysRemaining = daysRemaining,
+            dailyBurnRate = burnRate,
+            safeToSpendPerDay = safePerDay,
+            projectedMonthEndSpend = projected,
+            paceLabel = pace
+        )
+    }
+
+    fun computeCreditCardCycle(snapshot: LedgerSnapshot): CreditCardCycleSummary {
+        val billingDay = snapshot.cardBillingDay.coerceIn(1, 28)
+        val graceDays = snapshot.cardGraceDays.coerceIn(1, 45)
+        val limit = snapshot.cardCreditLimit.coerceAtLeast(0.0)
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val nowCal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        val curDay = nowCal.get(Calendar.DAY_OF_MONTH)
+        val cycleEndCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            set(nowCal.get(Calendar.YEAR), nowCal.get(Calendar.MONTH), billingDay, 0, 0, 0)
+            if (curDay > billingDay) add(Calendar.MONTH, 1)
+        }
+        val cycleStartCal = (cycleEndCal.clone() as Calendar).apply {
+            add(Calendar.MONTH, -1)
+            add(Calendar.DAY_OF_MONTH, 1)
+        }
+        val dueCal = (cycleEndCal.clone() as Calendar).apply {
+            add(Calendar.DAY_OF_MONTH, graceDays)
+        }
+        val cycleStartKey = fmt.format(cycleStartCal.time)
+        val cycleEndKey = fmt.format(cycleEndCal.time)
+        val nextDueKey = fmt.format(dueCal.time)
+        var unbilled = 0.0
+        var billedDue = 0.0
+        snapshot.expenses.filter { it.entryType == EntryType.EXPENSE && it.paymentMode == PaymentMode.CARD }.forEach { exp ->
+            val dKey = exp.createdAt.take(10)
+            val rem = expenseRemainingPart(exp)
+            if (dKey >= cycleStartKey && dKey <= cycleEndKey) {
+                unbilled += exp.balance.coerceAtLeast(0.0)
+            } else if (dKey < cycleStartKey && rem > 0.0) {
+                billedDue += rem
+            }
+        }
+        val totalOut = kotlin.math.round((unbilled + billedDue) * 100.0) / 100.0
+        val utilPct = if (limit > 0.0) kotlin.math.round((totalOut / limit) * 100.0).toInt().coerceIn(0, 100) else 0
+        return CreditCardCycleSummary(
+            cycleStartKey = cycleStartKey,
+            cycleEndKey = cycleEndKey,
+            nextPaymentDueKey = nextDueKey,
+            unbilledCycleSpend = kotlin.math.round(unbilled * 100.0) / 100.0,
+            billedStatementDue = kotlin.math.round(billedDue * 100.0) / 100.0,
+            totalOutstanding = totalOut,
+            creditLimit = limit,
+            utilizationPct = utilPct
+        )
+    }
+
+    fun applyBulkAssignLabel(snapshot: LedgerSnapshot, expIds: Set<String>, labelId: String): LedgerSnapshot {
+        if (expIds.isEmpty() || snapshot.labels.none { it.id == labelId }) return snapshot
+        val lblName = snapshot.labels.first { it.id == labelId }.name
+        val now = nowIso()
+        val updated = snapshot.expenses.map { item ->
+            if (expIds.contains(item.id) && !item.labelIds.contains(labelId)) {
+                item.copy(
+                    labelIds = item.labelIds + labelId,
+                    updatedAt = now,
+                    auditLog = item.auditLog + AuditEntry(action = "Updated", at = now, summary = "Bulk assigned label $lblName")
+                )
+            } else item
+        }
+        return snapshot.copy(expenses = updated)
+    }
+
+    fun applyBulkChangeWallet(snapshot: LedgerSnapshot, expIds: Set<String>, mode: PaymentMode): LedgerSnapshot {
+        if (expIds.isEmpty()) return snapshot
+        val now = nowIso()
+        val updated = snapshot.expenses.map { item ->
+            if (expIds.contains(item.id) && item.paymentMode != mode) {
+                item.copy(
+                    paymentMode = mode,
+                    updatedAt = now,
+                    auditLog = item.auditLog + AuditEntry(action = "Updated", at = now, summary = "Bulk changed wallet to ${mode.label}")
+                )
+            } else item
+        }
+        return snapshot.copy(expenses = updated)
+    }
+
+    fun applyBulkMerchantRename(snapshot: LedgerSnapshot, oldName: String, newName: String): LedgerSnapshot {
+        val targetKey = oldName.trim().lowercase(Locale.US).replace(Regex("""\s*\(copy\)\s*$"""), "")
+        val cleanNew = newName.trim()
+        if (targetKey.isBlank() || cleanNew.isBlank()) return snapshot
+        val now = nowIso()
+        val updated = snapshot.expenses.map { item ->
+            val k = item.quote.trim().lowercase(Locale.US).replace(Regex("""\s*\(copy\)\s*$"""), "")
+            if (k == targetKey && item.quote != cleanNew) {
+                item.copy(
+                    quote = cleanNew,
+                    updatedAt = now,
+                    auditLog = item.auditLog + AuditEntry(action = "Updated", at = now, summary = "Bulk renamed merchant from '${item.quote}' to '$cleanNew'")
+                )
+            } else item
+        }
+        return snapshot.copy(expenses = updated)
+    }
+
+    fun buildUpiPaymentUri(vpa: String, payeeName: String, amount: Double, note: String = "Expense Ledger IOU"): String {
+        val cleanVpa = vpa.trim()
+        if (cleanVpa.isBlank()) return ""
+        val cleanAmt = String.format(Locale.US, "%.2f", amount.coerceAtLeast(0.0))
+        val encName = Uri.encode(payeeName.trim().ifBlank { "Expense Ledger" })
+        val encNote = Uri.encode(note.trim().ifBlank { "Expense Ledger IOU" })
+        return "upi://pay?pa=${Uri.encode(cleanVpa)}&pn=$encName&am=$cleanAmt&cu=INR&tn=$encNote"
+    }
+
+    fun generateOfflineQrMatrix(payload: String, size: Int = 21): List<List<Boolean>> {
+        val grid = MutableList(size) { MutableList(size) { false } }
+        val reserved = MutableList(size) { MutableList(size) { false } }
+        fun placeFinder(r0: Int, c0: Int) {
+            for (dr in -1..7) {
+                for (dc in -1..7) {
+                    val r = r0 + dr
+                    val c = c0 + dc
+                    if (r in 0 until size && c in 0 until size) {
+                        reserved[r][c] = true
+                        val inOuter = dr in 0..6 && dc in 0..6 && (dr == 0 || dr == 6 || dc == 0 || dc == 6)
+                        val inInner = dr in 2..4 && dc in 2..4
+                        grid[r][c] = inOuter || inInner
+                    }
+                }
+            }
+        }
+        placeFinder(0, 0)
+        placeFinder(0, size - 7)
+        placeFinder(size - 7, 0)
+        for (i in 8 until size - 8) {
+            reserved[6][i] = true
+            reserved[i][6] = true
+            grid[6][i] = i % 2 == 0
+            grid[i][6] = i % 2 == 0
+        }
+        val text = payload.ifBlank { "upi://pay" }
+        var h1 = 0x811c9dc5.toInt()
+        var h2 = 0x01000193
+        text.forEachIndexed { idx, ch ->
+            h1 = h1 xor (ch.code + idx * 31)
+            h1 *= 0x01000193
+            h2 = h2 xor (ch.code * 131 + idx)
+            h2 = (h2 shl 5) or (h2 ushr 27)
+        }
+        for (r in 0 until size) {
+            for (c in 0 until size) {
+                if (!reserved[r][c]) {
+                    val charCode = text[(r * size + c) % text.length].code
+                    val mix = ((r * 37 + c * 73 + charCode * 17) xor h1 xor (h2 ushr ((r + c) % 16))) and 0xffff
+                    grid[r][c] = (mix % 3) != 0
+                }
+            }
+        }
+        return grid
+    }
 }
 
 class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledger.db", null, 1) {
@@ -1952,6 +2186,8 @@ class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledg
                 }
             })
         }
+        put("warrantyExpiryDate", e.warrantyExpiryDate ?: JSONObject.NULL)
+        put("returnDeadlineDate", e.returnDeadlineDate ?: JSONObject.NULL)
     }
 
     fun encodeTemplate(t: ExpenseTemplateRecord): JSONObject = JSONObject().apply {
@@ -2084,6 +2320,10 @@ class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledg
             }
         })
         root.put("autoLockSeconds", snapshot.autoLockSeconds)
+        root.put("upiVpa", snapshot.upiVpa ?: JSONObject.NULL)
+        root.put("cardBillingDay", snapshot.cardBillingDay)
+        root.put("cardGraceDays", snapshot.cardGraceDays)
+        root.put("cardCreditLimit", snapshot.cardCreditLimit)
         return root.toString()
     }
 
@@ -2192,6 +2432,9 @@ class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledg
             }
         }
 
+        val warrantyExpiryDate = if (o.isNull("warrantyExpiryDate")) null else o.optString("warrantyExpiryDate").takeIf { it.isNotBlank() }
+        val returnDeadlineDate = if (o.isNull("returnDeadlineDate")) null else o.optString("returnDeadlineDate").takeIf { it.isNotBlank() }
+
         return ExpenseRecord(
             id = o.optString("id"),
             balance = balance,
@@ -2211,7 +2454,9 @@ class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledg
             paidAmount = paidAmount,
             partialPayments = partials,
             receiptAttachment = receipt,
-            splitShares = splits
+            splitShares = splits,
+            warrantyExpiryDate = warrantyExpiryDate,
+            returnDeadlineDate = returnDeadlineDate
         )
     }
 
@@ -2402,6 +2647,10 @@ class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledg
 
             val rawAutoLock = root.optInt("autoLockSeconds", 0)
             val autoLockSeconds = if (rawAutoLock == 30 || rawAutoLock == 60 || rawAutoLock == 300) rawAutoLock else 0
+            val upiVpa = if (root.isNull("upiVpa")) null else root.optString("upiVpa").trim().takeIf { it.isNotBlank() }
+            val cardBillingDay = root.optInt("cardBillingDay", 18).coerceIn(1, 28)
+            val cardGraceDays = root.optInt("cardGraceDays", 20).coerceIn(1, 45)
+            val cardCreditLimit = root.optDouble("cardCreditLimit", 50000.0).coerceAtLeast(0.0)
 
             LedgerSnapshot(
                 expenses = expenses,
@@ -2423,7 +2672,11 @@ class LedgerDbHelper(context: Context) : SQLiteOpenHelper(context, "expense_ledg
                 iouRepayments = iouReps,
                 savingsGoals = goals,
                 goalTransactions = gTxs,
-                autoLockSeconds = autoLockSeconds
+                autoLockSeconds = autoLockSeconds,
+                upiVpa = upiVpa,
+                cardBillingDay = cardBillingDay,
+                cardGraceDays = cardGraceDays,
+                cardCreditLimit = cardCreditLimit
             )
         } catch (_: Exception) {
             createEmptySnapshot()

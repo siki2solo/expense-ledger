@@ -191,6 +191,8 @@ fun ExpenseLedgerApp(
     var prefillPaymentMode by remember { mutableStateOf(PaymentMode.UPI) }
     var prefillIsPinned by remember { mutableStateOf(false) }
     var prefillDueDate by remember { mutableStateOf("") }
+    var prefillWarrantyExpiryDate by remember { mutableStateOf("") }
+    var prefillReturnDeadlineDate by remember { mutableStateOf("") }
     var prefillLabelIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var prefillAttachedListIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var prefillCalcHistoryId by remember { mutableStateOf<String?>(null) }
@@ -212,6 +214,8 @@ fun ExpenseLedgerApp(
     var entryTypeFilter by remember { mutableStateOf<EntryType?>(null) }
     var paymentModeFilter by remember { mutableStateOf<PaymentMode?>(null) }
     var dateWindowFilter by remember { mutableStateOf(DateWindowFilter.ALL) }
+    var customStartDate by remember { mutableStateOf("") }
+    var customEndDate by remember { mutableStateOf("") }
     var sortOrder by remember { mutableStateOf(ExpenseSortOrder.NEWEST) }
     var pinnedOnlyFilter by remember { mutableStateOf(false) }
     var labelFilterId by remember { mutableStateOf<String?>(null) }
@@ -509,6 +513,9 @@ fun ExpenseLedgerApp(
     }
     val dueAlertSummary = remember(snapshot.expenses) {
         LedgerMath.collectDueAlerts(snapshot.expenses)
+    }
+    val safeToSpend = remember(snapshot) {
+        LedgerMath.computeSafeToSpend(snapshot)
     }
 
     val sysDark = isSystemInDarkTheme()
@@ -925,6 +932,7 @@ fun ExpenseLedgerApp(
                         liveWallets = liveWallets,
                         goalProgress = goalProgress,
                         dueAlertSummary = dueAlertSummary,
+                        safeToSpend = safeToSpend,
                         dueRemindersEnabled = snapshot.dueRemindersEnabled,
                         showDueBanner = showDueBanner,
                         hideBalances = snapshot.hideBalances,
@@ -934,6 +942,8 @@ fun ExpenseLedgerApp(
                         entryTypeFilter = entryTypeFilter,
                         paymentModeFilter = paymentModeFilter,
                         dateWindowFilter = dateWindowFilter,
+                        customStartDate = customStartDate,
+                        customEndDate = customEndDate,
                         sortOrder = sortOrder,
                         exactDateFilter = exactDateFilter,
                         pinnedOnlyFilter = pinnedOnlyFilter,
@@ -951,6 +961,8 @@ fun ExpenseLedgerApp(
                         onEntryTypeFilterChange = { entryTypeFilter = it },
                         onPaymentModeFilterChange = { paymentModeFilter = it },
                         onDateWindowFilterChange = { dateWindowFilter = it },
+                        onCustomStartDateChange = { customStartDate = it },
+                        onCustomEndDateChange = { customEndDate = it },
                         onSortOrderChange = { sortOrder = it },
                         onClearExactDate = { exactDateFilter = null },
                         onPinnedOnlyFilterChange = { pinnedOnlyFilter = it },
@@ -961,6 +973,8 @@ fun ExpenseLedgerApp(
                             entryTypeFilter = null
                             paymentModeFilter = null
                             dateWindowFilter = DateWindowFilter.ALL
+                            customStartDate = ""
+                            customEndDate = ""
                             sortOrder = ExpenseSortOrder.NEWEST
                             exactDateFilter = null
                             pinnedOnlyFilter = false
@@ -1005,6 +1019,27 @@ fun ExpenseLedgerApp(
                                 bulkMode = false
                                 selectedExpenseIds = emptySet()
                                 showActionSnackbar("Marked $count entries ${targetStatus.label}", prev)
+                            }
+                        },
+                        onBulkAssignLabel = { lblId ->
+                            if (selectedExpenseIds.isNotEmpty()) {
+                                val prev = snapshot
+                                val count = selectedExpenseIds.size
+                                val lblName = snapshot.labels.firstOrNull { it.id == lblId }?.name ?: "#Label"
+                                persist(LedgerMath.applyBulkAssignLabel(snapshot, selectedExpenseIds, lblId))
+                                bulkMode = false
+                                selectedExpenseIds = emptySet()
+                                showActionSnackbar("Assigned $lblName to $count entries", prev)
+                            }
+                        },
+                        onBulkChangeWallet = { mode ->
+                            if (selectedExpenseIds.isNotEmpty()) {
+                                val prev = snapshot
+                                val count = selectedExpenseIds.size
+                                persist(LedgerMath.applyBulkChangeWallet(snapshot, selectedExpenseIds, mode))
+                                bulkMode = false
+                                selectedExpenseIds = emptySet()
+                                showActionSnackbar("Changed wallet to ${mode.label} for $count entries", prev)
                             }
                         },
                         onBulkMoveToBin = {
@@ -1123,6 +1158,8 @@ fun ExpenseLedgerApp(
                             prefillPaymentMode = exp.paymentMode
                             prefillIsPinned = exp.isPinned
                             prefillDueDate = exp.dueDate ?: ""
+                            prefillWarrantyExpiryDate = exp.warrantyExpiryDate ?: ""
+                            prefillReturnDeadlineDate = exp.returnDeadlineDate ?: ""
                             prefillLabelIds = exp.labelIds
                             prefillAttachedListIds = exp.attachedListIds
                             prefillCalcHistoryId = exp.calcHistoryId
@@ -1275,6 +1312,8 @@ fun ExpenseLedgerApp(
                 initialPaymentMode = prefillPaymentMode,
                 initialIsPinned = prefillIsPinned,
                 initialDueDate = prefillDueDate,
+                initialWarrantyExpiryDate = prefillWarrantyExpiryDate,
+                initialReturnDeadlineDate = prefillReturnDeadlineDate,
                 initialLabelIds = prefillLabelIds,
                 initialAttachedListIds = prefillAttachedListIds,
                 initialSplitShares = prefillSplitShares,
@@ -1289,10 +1328,12 @@ fun ExpenseLedgerApp(
                 },
                 onClearReceiptPhoto = { pendingReceiptAttachment = null },
                 onDismiss = { showExpenseModal = false },
-                onSave = { balance, quote, status, labelIds, attachedListIds, saveAsTemplate, recurrence, entryType, paymentMode, isPinned, dueDate, splitShares ->
+                onSave = { balance, quote, status, labelIds, attachedListIds, saveAsTemplate, recurrence, entryType, paymentMode, isPinned, dueDate, warrantyExpiryDate, returnDeadlineDate, splitShares ->
                     val now = LedgerMath.nowIso()
                     val finalStatus = if (entryType == EntryType.INCOME) ExpenseStatus.PAID else status
                     val normalizedDue = dueDate.trim().takeIf { Regex("""^\d{4}-\d{2}-\d{2}$""").matches(it) }
+                    val normalizedWarranty = warrantyExpiryDate.trim().takeIf { Regex("""^\d{4}-\d{2}-\d{2}$""").matches(it) }
+                    val normalizedReturn = returnDeadlineDate.trim().takeIf { Regex("""^\d{4}-\d{2}-\d{2}$""").matches(it) }
                     val nextExpenses = if (editingExpense == null) {
                         val entry = ExpenseRecord(
                             balance = balance,
@@ -1311,7 +1352,9 @@ fun ExpenseLedgerApp(
                             dueDate = normalizedDue,
                             paidAmount = if (finalStatus == ExpenseStatus.PAID) balance else 0.0,
                             receiptAttachment = pendingReceiptAttachment,
-                            splitShares = splitShares
+                            splitShares = splitShares,
+                            warrantyExpiryDate = normalizedWarranty,
+                            returnDeadlineDate = normalizedReturn
                         )
                         listOf(entry) + snapshot.expenses
                     } else {
@@ -1340,7 +1383,9 @@ fun ExpenseLedgerApp(
                                     dueDate = normalizedDue,
                                     paidAmount = nextPaid,
                                     receiptAttachment = pendingReceiptAttachment,
-                                    splitShares = splitShares
+                                    splitShares = splitShares,
+                                    warrantyExpiryDate = normalizedWarranty,
+                                    returnDeadlineDate = normalizedReturn
                                 )
                             } else item
                         }
@@ -1610,6 +1655,19 @@ fun ExpenseLedgerApp(
                 onGoalTransaction = { goalId, kind, amt, walletMode ->
                     persist(LedgerMath.recordGoalTransaction(snapshot, goalId, kind, amt, walletMode))
                     showActionSnackbar(if (kind == "withdraw") "Withdrew ₹${formatAmount(amt)} from goal" else "Deposited ₹${formatAmount(amt)} into goal")
+                },
+                onUpdateUpiVpa = { nextVpa ->
+                    persist(snapshot.copy(upiVpa = nextVpa.trim().ifBlank { null }))
+                    showActionSnackbar("Saved UPI ID for offline QR IOUs")
+                },
+                onUpdateCardCycleSettings = { bDay, gDays, cLim ->
+                    persist(snapshot.copy(cardBillingDay = bDay.coerceIn(1, 28), cardGraceDays = gDays.coerceIn(1, 45), cardCreditLimit = cLim.coerceAtLeast(0.0)))
+                    showActionSnackbar("Updated credit card billing cycle")
+                },
+                onBulkRenameMerchant = { oldName, newName ->
+                    val prev = snapshot
+                    persist(LedgerMath.applyBulkMerchantRename(snapshot, oldName, newName))
+                    showActionSnackbar("Renamed merchant '$oldName' to '$newName'", prev)
                 },
                 onOpenInternationalCalendar = {
                     showInsightsDialog = false
@@ -1895,6 +1953,7 @@ private fun ExpensesScreen(
     templates: List<ExpenseTemplateRecord>,
     liveWallets: List<LiveWalletBalanceRow>,
     goalProgress: List<GoalProgressSummary>,
+    safeToSpend: SafeToSpendSummary,
     dueAlertSummary: DueAlertSummary,
     dueRemindersEnabled: Boolean,
     showDueBanner: Boolean,
@@ -1905,6 +1964,8 @@ private fun ExpensesScreen(
     entryTypeFilter: EntryType?,
     paymentModeFilter: PaymentMode?,
     dateWindowFilter: DateWindowFilter,
+    customStartDate: String,
+    customEndDate: String,
     sortOrder: ExpenseSortOrder,
     exactDateFilter: String?,
     pinnedOnlyFilter: Boolean,
@@ -1917,6 +1978,8 @@ private fun ExpensesScreen(
     onEntryTypeFilterChange: (EntryType?) -> Unit,
     onPaymentModeFilterChange: (PaymentMode?) -> Unit,
     onDateWindowFilterChange: (DateWindowFilter) -> Unit,
+    onCustomStartDateChange: (String) -> Unit,
+    onCustomEndDateChange: (String) -> Unit,
     onSortOrderChange: (ExpenseSortOrder) -> Unit,
     onClearExactDate: () -> Unit,
     onPinnedOnlyFilterChange: (Boolean) -> Unit,
@@ -1926,6 +1989,8 @@ private fun ExpensesScreen(
     onToggleSelectId: (String) -> Unit,
     onToggleSelectAll: (List<String>) -> Unit,
     onBulkStatus: (ExpenseStatus) -> Unit,
+    onBulkAssignLabel: (String) -> Unit,
+    onBulkChangeWallet: (PaymentMode) -> Unit,
     onBulkMoveToBin: () -> Unit,
     onToggleQuickTemplates: () -> Unit,
     onLogTemplate: (ExpenseTemplateRecord) -> Unit,
@@ -1945,12 +2010,12 @@ private fun ExpensesScreen(
     onAddFirstExpense: () -> Unit
 ) {
     val q = searchQuery.trim()
-    val filteredExpenses = remember(expenses, labels, lists, q, statusFilter, entryTypeFilter, paymentModeFilter, dateWindowFilter, sortOrder, exactDateFilter, pinnedOnlyFilter, labelFilterId) {
+    val filteredExpenses = remember(expenses, labels, lists, q, statusFilter, entryTypeFilter, paymentModeFilter, dateWindowFilter, customStartDate, customEndDate, sortOrder, exactDateFilter, pinnedOnlyFilter, labelFilterId) {
         expenses.filter { exp ->
             val matchStatus = statusFilter == null || (exp.entryType == EntryType.EXPENSE && exp.status == statusFilter)
             val matchEntryType = entryTypeFilter == null || exp.entryType == entryTypeFilter
             val matchMode = paymentModeFilter == null || exp.paymentMode == paymentModeFilter
-            val matchDate = LedgerMath.filterByDateWindow(exp, dateWindowFilter)
+            val matchDate = LedgerMath.filterByDateWindow(exp, dateWindowFilter, customStartDate, customEndDate)
             val matchExactDate = exactDateFilter == null || exp.createdAt.startsWith(exactDateFilter) || exp.dueDate == exactDateFilter
             val matchPin = !pinnedOnlyFilter || exp.isPinned
             val matchLabel = labelFilterId == null || exp.labelIds.contains(labelFilterId)
@@ -2243,12 +2308,73 @@ private fun ExpensesScreen(
                         }
                     }
 
-                    if (liveWallets.isNotEmpty() || goalProgress.isNotEmpty()) {
+                    if (dateWindowFilter == DateWindowFilter.CUSTOM) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = customStartDate,
+                                onValueChange = onCustomStartDateChange,
+                                label = { Text("From (YYYY-MM-DD)", fontSize = 10.sp) },
+                                placeholder = { Text("2026-11-01", fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = customEndDate,
+                                onValueChange = onCustomEndDateChange,
+                                label = { Text("To (YYYY-MM-DD)", fontSize = 10.sp) },
+                                placeholder = { Text("2026-11-30", fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                        }
+                    }
+
+                    if (liveWallets.isNotEmpty() || goalProgress.isNotEmpty() || safeToSpend.monthlyBudgetPool > 0.0 || safeToSpend.spentSoFar > 0.0) {
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (safeToSpend.monthlyBudgetPool > 0.0 || safeToSpend.spentSoFar > 0.0) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isDark) Color(0xFF0F172A) else Color(0xFFFFFFFF),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF059669).copy(alpha = 0.45f)),
+                                    modifier = Modifier.clickable { onOpenInsightsSection(0) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (safeToSpend.monthlyBudgetPool > 0.0) "Safe: ₹${LedgerMath.formatDisplayAmt(safeToSpend.safeToSpendPerDay, hideBalances)}/d" else "Burn: ₹${LedgerMath.formatDisplayAmt(safeToSpend.dailyBurnRate, hideBalances)}/d",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF34D399)
+                                        )
+                                    }
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (isDark) Color(0xFF0F172A) else Color(0xFFFFFFFF),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF6366F1).copy(alpha = 0.45f)),
+                                modifier = Modifier.clickable { onOpenInsightsSection(5) }
+                            ) {
+                                Text(
+                                    text = "Merchants",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDark) Color(0xFFA5B4FC) else Color(0xFF4F46E5),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                             liveWallets.forEach { w ->
                                 val isNeg = w.liveBalance < 0.0
                                 Surface(
@@ -2602,6 +2728,28 @@ private fun ExpensesScreen(
                                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                                         )
                                     }
+                                    if (!exp.returnDeadlineDate.isNullOrBlank()) {
+                                        Text(
+                                            text = "Return: ${exp.returnDeadlineDate}",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFFBBF24),
+                                            modifier = Modifier
+                                                .background(Color(0xFFF59E0B).copy(alpha = 0.16f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                    if (!exp.warrantyExpiryDate.isNullOrBlank()) {
+                                        Text(
+                                            text = "Warranty: ${exp.warrantyExpiryDate}",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF38BDF8),
+                                            modifier = Modifier
+                                                .background(Color(0xFF0284C7).copy(alpha = 0.16f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                        )
+                                    }
                                 }
                                 Spacer(Modifier.height(6.dp))
                                 Text(
@@ -2944,6 +3092,20 @@ private fun ExpensesScreen(
                         enabled = selectedExpenseIds.isNotEmpty(),
                         onClick = { onBulkStatus(ExpenseStatus.NEED) }
                     ) { Text("Need", fontSize = 11.sp) }
+                    labels.take(4).forEach { lbl ->
+                        OutlinedButton(
+                            enabled = selectedExpenseIds.isNotEmpty(),
+                            onClick = { onBulkAssignLabel(lbl.id) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("+ #${lbl.name}", fontSize = 10.sp) }
+                    }
+                    PaymentMode.entries.forEach { pm ->
+                        OutlinedButton(
+                            enabled = selectedExpenseIds.isNotEmpty(),
+                            onClick = { onBulkChangeWallet(pm) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("→ ${pm.label}", fontSize = 10.sp) }
+                    }
                     Button(
                         enabled = selectedExpenseIds.isNotEmpty(),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
@@ -3182,6 +3344,8 @@ private fun ExpenseEditorDialog(
     initialPaymentMode: PaymentMode,
     initialIsPinned: Boolean,
     initialDueDate: String,
+    initialWarrantyExpiryDate: String = "",
+    initialReturnDeadlineDate: String = "",
     initialLabelIds: List<String>,
     initialAttachedListIds: List<String>,
     initialSplitShares: List<ExpenseSplitShare> = emptyList(),
@@ -3194,7 +3358,7 @@ private fun ExpenseEditorDialog(
     onPickReceiptPhoto: () -> Unit,
     onClearReceiptPhoto: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (Double, String, ExpenseStatus, List<String>, List<String>, Boolean, RecurrenceCycle, EntryType, PaymentMode, Boolean, String, List<ExpenseSplitShare>) -> Unit
+    onSave: (Double, String, ExpenseStatus, List<String>, List<String>, Boolean, RecurrenceCycle, EntryType, PaymentMode, Boolean, String, String, String, List<ExpenseSplitShare>) -> Unit
 ) {
     var balanceText by remember { mutableStateOf(initialBalance) }
     var quoteText by remember { mutableStateOf(initialQuote) }
@@ -3203,6 +3367,8 @@ private fun ExpenseEditorDialog(
     var status by remember { mutableStateOf(existing?.status ?: initialStatus ?: ExpenseStatus.NEED) }
     var isPinned by remember { mutableStateOf(existing?.isPinned ?: initialIsPinned) }
     var dueDateText by remember { mutableStateOf(existing?.dueDate ?: initialDueDate) }
+    var warrantyExpiryText by remember { mutableStateOf(existing?.warrantyExpiryDate ?: initialWarrantyExpiryDate) }
+    var returnDeadlineText by remember { mutableStateOf(existing?.returnDeadlineDate ?: initialReturnDeadlineDate) }
     var selectedLabels by remember { mutableStateOf(initialLabelIds.toSet()) }
     var attachedListIds by remember { mutableStateOf(initialAttachedListIds.toSet()) }
     var splitShares by remember { mutableStateOf(existing?.splitShares ?: initialSplitShares) }
@@ -3480,6 +3646,20 @@ private fun ExpenseEditorDialog(
                         placeholder = { Text("2026-11-25", fontSize = 12.sp) },
                         singleLine = true
                     )
+                    OutlinedTextField(
+                        value = returnDeadlineText,
+                        onValueChange = { returnDeadlineText = it },
+                        label = { Text("Return Deadline (YYYY-MM-DD · Optional)") },
+                        placeholder = { Text("2026-12-05", fontSize = 12.sp) },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = warrantyExpiryText,
+                        onValueChange = { warrantyExpiryText = it },
+                        label = { Text("Warranty Expiry (YYYY-MM-DD · Optional)") },
+                        placeholder = { Text("2027-11-25", fontSize = 12.sp) },
+                        singleLine = true
+                    )
                 }
 
                 Row(
@@ -3631,6 +3811,8 @@ private fun ExpenseEditorDialog(
                         paymentMode,
                         isPinned,
                         dueDateText,
+                        warrantyExpiryText,
+                        returnDeadlineText,
                         if (entryType == EntryType.EXPENSE) splitShares else emptyList()
                     )
                 }
@@ -3884,6 +4066,39 @@ private fun CalculatorSheetContent(
                 modifier = Modifier.align(Alignment.End)
             )
 
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    Triple("+5% GST", 5.0, true),
+                    Triple("+12% GST", 12.0, true),
+                    Triple("+18% GST", 18.0, true),
+                    Triple("-10% Disc", 10.0, false),
+                    Triple("-20% Disc", 20.0, false)
+                ).forEach { (lbl, pct, isTax) ->
+                    OutlinedButton(
+                        onClick = {
+                            val base = display.toDoubleOrNull() ?: 0.0
+                            if (base > 0.0) {
+                                val delta = kotlin.math.round(base * (pct / 100.0) * 100.0) / 100.0
+                                val res = kotlin.math.round((if (isTax) base + delta else kotlin.math.max(0.0, base - delta)) * 100.0) / 100.0
+                                val expr = "${formatAmount(base)} $lbl"
+                                display = formatAmount(res)
+                                formulaPreview = "$expr = $display"
+                                onRecordHistory(expr, res)
+                                accumulator = null
+                                pendingOp = null
+                                waitingNext = true
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(lbl, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+
             val rows = listOf(
                 listOf("AC", "C", "%", "÷"),
                 listOf("7", "8", "9", "×"),
@@ -4059,6 +4274,9 @@ private fun InsightsDialog(
     snapshot: LedgerSnapshot,
     initialSection: Int = 0,
     onUpdateOpeningBalances: (Map<PaymentMode, Double>) -> Unit,
+    onUpdateUpiVpa: (String) -> Unit,
+    onUpdateCardCycleSettings: (Int, Int, Double) -> Unit,
+    onBulkRenameMerchant: (String, String) -> Unit,
     onCreateTransfer: (PaymentMode, PaymentMode, Double, String) -> Unit,
     onDeleteTransfer: (String) -> Unit,
     onRecordIouRepayment: (String, Double, PaymentMode, String) -> Unit,
@@ -4075,6 +4293,7 @@ private fun InsightsDialog(
     var selectedDateKey by remember { mutableStateOf<String?>(null) }
     var showOpeningEditor by remember { mutableStateOf(false) }
     var showTransferForm by remember { mutableStateOf(false) }
+    var showCardCycleEditor by remember { mutableStateOf(false) }
     var trfFrom by remember { mutableStateOf(PaymentMode.BANK) }
     var trfTo by remember { mutableStateOf(PaymentMode.UPI) }
     var trfAmtText by remember { mutableStateOf("") }
@@ -4084,6 +4303,16 @@ private fun InsightsDialog(
     var startCash by remember(snapshot.walletStartingBalances) { mutableStateOf(formatAmount(snapshot.walletStartingBalances[PaymentMode.CASH] ?: 0.0)) }
     var startCard by remember(snapshot.walletStartingBalances) { mutableStateOf(formatAmount(snapshot.walletStartingBalances[PaymentMode.CARD] ?: 0.0)) }
     var startBank by remember(snapshot.walletStartingBalances) { mutableStateOf(formatAmount(snapshot.walletStartingBalances[PaymentMode.BANK] ?: 0.0)) }
+
+    var cardBillDayText by remember(snapshot.cardBillingDay) { mutableStateOf(snapshot.cardBillingDay.toString()) }
+    var cardGraceDaysText by remember(snapshot.cardGraceDays) { mutableStateOf(snapshot.cardGraceDays.toString()) }
+    var cardLimitText by remember(snapshot.cardCreditLimit) { mutableStateOf(formatAmount(snapshot.cardCreditLimit)) }
+
+    var upiVpaText by remember(snapshot.upiVpa) { mutableStateOf(snapshot.upiVpa.orEmpty()) }
+    var activeQrFriend by remember { mutableStateOf<String?>(null) }
+
+    var renameSourceMerchant by remember { mutableStateOf<String?>(null) }
+    var renameTargetMerchant by remember { mutableStateOf("") }
 
     var repayFriend by remember { mutableStateOf("") }
     var repayAmt by remember { mutableStateOf("") }
@@ -4100,6 +4329,12 @@ private fun InsightsDialog(
         snapshot.expenses.filter { it.entryType == EntryType.EXPENSE && it.createdAt.startsWith(monthKey) }
     }
     val monthTotal = remember(monthExpenses) { monthExpenses.sumOf { it.balance } }
+    val safeToSpend = remember(snapshot.expenses, snapshot.labels, monthKey) {
+        LedgerMath.computeSafeToSpend(snapshot.expenses, snapshot.labels, monthKey)
+    }
+    val cardCycle = remember(snapshot) {
+        LedgerMath.computeCreditCardCycle(snapshot)
+    }
     val cashflow = remember(snapshot.expenses, monthKey) {
         LedgerMath.computeCashflowSummary(snapshot.expenses, monthKey)
     }
@@ -4168,6 +4403,42 @@ private fun InsightsDialog(
 
                 when (activeSection) {
                     0 -> {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Daily Safe-to-Spend & Burn Rate", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = safeToSpend.status.uppercase(),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when (safeToSpend.status) {
+                                            "over-pace" -> Color(0xFFDC2626)
+                                            "caution" -> Color(0xFFD97706)
+                                            else -> Color(0xFF059669)
+                                        }
+                                    )
+                                }
+                                Text(
+                                    text = if (safeToSpend.monthlyBudgetPool > 0.0) "Safe Today: ₹${LedgerMath.formatDisplayAmt(safeToSpend.safeToSpendPerDay, hideBalances)} / day" else "Set a #Label Monthly Cap to compute Safe-to-Spend",
+                                    fontSize = 13.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF059669)
+                                )
+                                Text(
+                                    text = "Burn Rate: ₹${LedgerMath.formatDisplayAmt(safeToSpend.dailyBurnRate, hideBalances)}/d · Projected: ₹${LedgerMath.formatDisplayAmt(safeToSpend.projectedMonthEndSpend, hideBalances)}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                if (safeToSpend.monthlyBudgetPool > 0.0) {
+                                    Text(
+                                        text = "Budget Left: ₹${LedgerMath.formatDisplayAmt(safeToSpend.remainingBudget, hideBalances)} of ₹${LedgerMath.formatDisplayAmt(safeToSpend.monthlyBudgetPool, hideBalances)} (${safeToSpend.daysRemaining}d left)",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                         Text(
                             text = "Monthly Expense Total: ₹${LedgerMath.formatDisplayAmt(monthTotal, hideBalances)} (${monthExpenses.size} entries)",
                             fontSize = 12.sp,
@@ -4347,6 +4618,48 @@ private fun InsightsDialog(
                                 )
                             }
                         }
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Credit Card Billing Cycle & Statement", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    TextButton(onClick = { showCardCycleEditor = !showCardCycleEditor }) {
+                                        Text(if (showCardCycleEditor) "Hide" else "Cycle Config", fontSize = 10.sp)
+                                    }
+                                }
+                                Text(
+                                    text = "Cycle: ${cardCycle.cycleStartDate} → ${cardCycle.cycleEndDate} · Due: ${cardCycle.nextDueDate}",
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Text(
+                                    text = "Unbilled: ₹${LedgerMath.formatDisplayAmt(cardCycle.unbilledSpend, hideBalances)} · Billed Unpaid: ₹${LedgerMath.formatDisplayAmt(cardCycle.billedUnpaidDue, hideBalances)}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Utilization: ${cardCycle.utilizationPct}% of ₹${LedgerMath.formatDisplayAmt(cardCycle.creditLimit, hideBalances)}",
+                                    fontSize = 10.sp,
+                                    color = if (cardCycle.utilizationPct >= 80) Color(0xFFDC2626) else Color(0xFF059669)
+                                )
+                                LinearProgressIndicator(
+                                    progress = { (cardCycle.utilizationPct / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                                )
+                                if (showCardCycleEditor) {
+                                    OutlinedTextField(value = cardBillDayText, onValueChange = { cardBillDayText = it }, label = { Text("Statement Day (1-28)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                                    OutlinedTextField(value = cardGraceDaysText, onValueChange = { cardGraceDaysText = it }, label = { Text("Grace Days (5-45)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                                    OutlinedTextField(value = cardLimitText, onValueChange = { cardLimitText = it }, label = { Text("Credit Limit (₹)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+                                    Button(onClick = {
+                                        val bDay = (cardBillDayText.toIntOrNull() ?: 18).coerceIn(1, 28)
+                                        val gDays = (cardGraceDaysText.toIntOrNull() ?: 20).coerceIn(5, 45)
+                                        val cLim = (cardLimitText.toDoubleOrNull() ?: 50000.0).coerceAtLeast(1000.0)
+                                        onUpdateCardCycleSettings(bDay, gDays, cLim)
+                                        showCardCycleEditor = false
+                                    }) { Text("Save Card Cycle", fontSize = 11.sp) }
+                                }
+                            }
+                        }
                     }
                     2 -> {
                         Card(modifier = Modifier.fillMaxWidth()) {
@@ -4386,6 +4699,18 @@ private fun InsightsDialog(
                     }
                     3 -> {
                         Text("Split Bills & Friend IOUs", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = upiVpaText,
+                                onValueChange = { upiVpaText = it },
+                                label = { Text("Your UPI ID (e.g. name@upi)", fontSize = 10.sp) },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                            Button(onClick = { onUpdateUpiVpa(upiVpaText) }) {
+                                Text("Save UPI", fontSize = 10.sp)
+                            }
+                        }
                         if (friendIous.isEmpty()) {
                             Text("Add friend shares inside an expense editor to track IOUs separately.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
@@ -4408,13 +4733,56 @@ private fun InsightsDialog(
                                             fontFamily = FontFamily.Monospace
                                         )
                                         if (iou.outstanding > 0.0) {
-                                            OutlinedButton(
-                                                onClick = {
-                                                    repayFriend = iou.friendName
-                                                    repayAmt = formatAmount(iou.outstanding)
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                            ) { Text("Settle IOU", fontSize = 10.sp) }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        repayFriend = iou.friendName
+                                                        repayAmt = formatAmount(iou.outstanding)
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                ) { Text("Settle IOU", fontSize = 10.sp) }
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        activeQrFriend = if (activeQrFriend == iou.friendName) null else iou.friendName
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                ) { Text(if (activeQrFriend == iou.friendName) "Hide UPI QR" else "UPI QR", fontSize = 10.sp) }
+                                            }
+                                            if (activeQrFriend == iou.friendName) {
+                                                val vpa = upiVpaText.ifBlank { snapshot.upiVpa ?: "user@upi" }
+                                                val upiUri = remember(vpa, iou.outstanding, iou.friendName) {
+                                                    LedgerMath.buildUpiPaymentUri(vpa, "Expense Ledger", iou.outstanding, "IOU ${iou.friendName}")
+                                                }
+                                                val qrMatrix = remember(upiUri) {
+                                                    LedgerMath.generateOfflineQrMatrix(upiUri, 21)
+                                                }
+                                                Column(
+                                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Surface(
+                                                        color = Color.White,
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        modifier = Modifier.padding(4.dp)
+                                                    ) {
+                                                        Column(modifier = Modifier.padding(8.dp)) {
+                                                            qrMatrix.forEach { row ->
+                                                                Row {
+                                                                    row.forEach { dark ->
+                                                                        Box(
+                                                                            modifier = Modifier
+                                                                                .size(6.dp)
+                                                                                .background(if (dark) Color(0xFF0F172A) else Color.White)
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Text(upiUri, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4513,11 +4881,35 @@ private fun InsightsDialog(
                         }) { Text("Add Goal", fontSize = 11.sp) }
                     }
                     5 -> {
-                        Text("Most Frequent Merchants", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Merchant Directory & Bulk Rename", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        if (renameSourceMerchant != null) {
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Bulk Rename '$renameSourceMerchant'", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    OutlinedTextField(
+                                        value = renameTargetMerchant,
+                                        onValueChange = { renameTargetMerchant = it },
+                                        label = { Text("New Merchant Name") },
+                                        singleLine = true
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = {
+                                            val src = renameSourceMerchant
+                                            if (!src.isNullOrBlank() && renameTargetMerchant.isNotBlank()) {
+                                                onBulkRenameMerchant(src, renameTargetMerchant)
+                                                renameSourceMerchant = null
+                                                renameTargetMerchant = ""
+                                            }
+                                        }) { Text("Apply Rename", fontSize = 10.sp) }
+                                        TextButton(onClick = { renameSourceMerchant = null }) { Text("Cancel", fontSize = 10.sp) }
+                                    }
+                                }
+                            }
+                        }
                         if (merchants.isEmpty()) {
                             Text("No expenses logged for $monthKey.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
-                            merchants.take(8).forEachIndexed { idx, m ->
+                            merchants.take(12).forEachIndexed { idx, m ->
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -4532,12 +4924,20 @@ private fun InsightsDialog(
                                             Text("${idx + 1}. ${m.displayName}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text("${m.count}x · ${m.primaryMode.label} · Avg ₹${LedgerMath.formatDisplayAmt(m.avgSpent, hideBalances)}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
-                                        Text(
-                                            text = "₹${LedgerMath.formatDisplayAmt(m.totalSpent, hideBalances)}",
-                                            fontSize = 12.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = "₹${LedgerMath.formatDisplayAmt(m.totalSpent, hideBalances)}",
+                                                fontSize = 12.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            TextButton(onClick = {
+                                                renameSourceMerchant = m.displayName
+                                                renameTargetMerchant = m.displayName
+                                            }) {
+                                                Text("Rename", fontSize = 10.sp)
+                                            }
+                                        }
                                     }
                                 }
                             }
